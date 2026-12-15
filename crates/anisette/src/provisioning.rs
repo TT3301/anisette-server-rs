@@ -14,14 +14,10 @@ use sha2::{Digest, Sha256};
 use std::{
     fmt,
     io::{Cursor, Read},
-    sync::LazyLock,
     time::Duration,
 };
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const MAX_FIELD_BYTES: usize = 65536;
-static APPLE_ROOT_CA: LazyLock<Certificate> = LazyLock::new(|| {
-    Certificate::from_pem(include_bytes!("../apple-root-ca.pem")).expect("valid Apple Root CA PEM")
-});
 fn field<'a>(v: &'a Value, key: &str) -> Result<&'a Value> {
     v.as_dictionary()
         .and_then(|d| d.get(key))
@@ -58,10 +54,10 @@ fn response(request: RequestBuilder, stage: &str) -> Result<Value> {
     Value::from_reader(Cursor::new(bytes))
         .map_err(|error| format!("Apple {stage} invalid plist: {error}").into())
 }
-fn endpoint(value: &Value, key: &str) -> Result<url::Url> {
-    let url = url::Url::parse(string(value, key)?)?;
+fn endpoint(raw: &str) -> Result<url::Url> {
+    let url = url::Url::parse(raw)?;
     if url.scheme() != "https"
-        || url.host_str() != Some("gsa.apple.com")
+        || !matches!(url.host_str(), Some("gsa.apple.com" | "gsd.apple.com"))
         || url.port_or_known_default() != Some(443)
         || !url.username().is_empty()
         || url.password().is_some()
@@ -199,9 +195,10 @@ impl Exchange {
         identifier: [u8; 16],
         headers: ProvisioningHeaders<'_>,
     ) -> Result<(Self, Vec<u8>)> {
-        // Apple's provisioning root is absent from common Linux trust stores.
+        // Apple's provisioning roots are absent from common Linux trust stores.
+        let roots = Certificate::from_pem_bundle(include_bytes!("../apple-root-ca.pem"))?;
         let client = Client::builder()
-            .tls_certs_merge([APPLE_ROOT_CA.clone()])
+            .tls_certs_merge(roots)
             .default_headers(headers.for_device(identifier)?)
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(20))
@@ -215,7 +212,7 @@ impl Exchange {
         let urls = field(&bag, "urls")?;
         let start = post(
             &client,
-            endpoint(urls, "midStartProvisioning")?,
+            string(urls, "midStartProvisioning").and_then(endpoint)?,
             Dictionary::new(),
             "start provisioning",
         )?;
@@ -223,7 +220,7 @@ impl Exchange {
         Ok((
             Self {
                 client,
-                finish_url: endpoint(urls, "midFinishProvisioning")?,
+                finish_url: string(urls, "midFinishProvisioning").and_then(endpoint)?,
             },
             spim,
         ))
@@ -258,7 +255,7 @@ impl Exchange {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClientInfo, Dictionary, ProvisioningHeaders, Value, endpoint};
+    use super::{ClientInfo, ProvisioningHeaders, endpoint};
 
     #[test]
     fn apple_exchange_uses_selected_headers_and_derives_device_fields() {
@@ -286,23 +283,16 @@ mod tests {
         assert!(headers.values().all(|value| value.is_sensitive()));
     }
     #[test]
-    fn lookup_cannot_redirect_provisioning_to_untrusted_endpoints() {
-        for url in [
-            "http://gsa.apple.com/x",
-            "https://example.com/x",
-            "https://gsa.apple.com.evil.test/x",
-            "https://user@gsa.apple.com/x",
-            "https://gsa.apple.com:444/x",
-            "file:///etc/passwd",
-        ] {
-            let value =
-                Value::Dictionary(Dictionary::from_iter([("url", Value::String(url.into()))]));
-            assert!(endpoint(&value, "url").is_err());
-        }
-        let value = Value::Dictionary(Dictionary::from_iter([(
-            "url",
-            Value::String("https://gsa.apple.com/x".into()),
-        )]));
-        assert!(endpoint(&value, "url").is_ok());
+    fn lookup_only_accepts_trusted_provisioning_endpoints() {
+        assert!(endpoint("https://gsa.apple.com/x").is_ok());
+        assert!(endpoint("https://gsd.apple.com/x").is_ok());
+        assert!(endpoint("http://gsa.apple.com/x").is_err());
+        assert!(endpoint("https://example.com/x").is_err());
+        assert!(endpoint("https://other.apple.com/x").is_err());
+        assert!(endpoint("https://gsa.apple.com.evil.test/x").is_err());
+        assert!(endpoint("https://gsd.apple.com.evil.test/x").is_err());
+        assert!(endpoint("https://user@gsa.apple.com/x").is_err());
+        assert!(endpoint("https://gsa.apple.com:444/x").is_err());
+        assert!(endpoint("file:///etc/passwd").is_err());
     }
 }

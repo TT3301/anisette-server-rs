@@ -66,7 +66,6 @@ impl Backend {
                 client_info: adi_macos::provisioning::CLIENT_INFO,
                 user_agent: adi_macos::provisioning::USER_AGENT,
             },
-            // Android uses the Windows akd HTTP profile; its ADI binary remains Android.
             Self::Android => ClientInfo {
                 client_info: adi_android::CLIENT_INFO,
                 user_agent: adi_android::USER_AGENT,

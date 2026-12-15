@@ -47,7 +47,7 @@ Each variable is optional. The server reads these values once, before opening ba
 
 | Environment variable | Used for | Compiled default | Limit |
 | --- | --- | --- | --- |
-| `ANISETTE_ANDROID_CLIENT_INFO` | Android client info | `<PC> <Windows;6.2(0,0);9200> <com.apple.AuthKit/1 (com.apple.akd/1.0)>` | 512 bytes |
+| `ANISETTE_ANDROID_CLIENT_INFO` | Android client info | `<arm64-v8a><Android; 14; 34><com.apple.AuthKit/1 (com.apple.android.music/4.9.6)>` | 512 bytes |
 | `ANISETTE_ANDROID_USER_AGENT` | Android user agent | `akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0` | 512 bytes |
 | `ANISETTE_ANDROID_V3_ROUTING` | Android V3 fallback | `17106176` (`0x01050500`) | Positive decimal u64 |
 | `ANISETTE_MACOS_CLIENT_INFO` | macOS client info | `<MacBookPro16,2> <Mac OS X;26.7.1;25G241> <com.apple.AuthKit/1 (com.apple.akd/1.0)>` | 512 bytes |
@@ -115,7 +115,7 @@ Repeat with `--backend macos` or `--backend windows`.
 
 ### Provisioning TLS settings
 
-Provisioning uses `reqwest` with `rustls`, platform root certificates, and the bundled Apple Inc. Root CA (`crates/anisette/apple-root-ca.pem`). Redirects are disabled, provisioning URLs are restricted to `https://gsa.apple.com`, and requests enforce a 10-second connect timeout, 20-second total timeout, and 1 MiB response body limit.
+The server looks up endpoints at `gsa.apple.com` and accepts only `gsa.apple.com` and `gsd.apple.com` (Android) over HTTPS on port 443. `reqwest` uses `rustls` with system and [bundled Apple roots](upstream.md#platform-and-tls-references). Redirects are disabled. Requests have a 10-second connect timeout, 20-second total timeout and 1 MiB response limit.
 
 ## Local image builds
 

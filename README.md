@@ -43,7 +43,7 @@ docker run --rm -p 127.0.0.1:6969:6969 \
   ghcr.io/fdkevin0/anisette-server-rs:latest --backend macos
 ```
 
-All three backends support V1 (`GET /`) directly. Non-default V1 backends are provisioned lazily on first request and store their state under `/data/<backend>/identity.json`. Standard unmodified V3 clients (AltStore, SideStore) can use `android` or `windows`—start the server with `--backend windows` for V3 clients since they require a queryless base URL (see [Compatibility](docs/compatibility.md) for 2FA notes); provisioning new macOS devices over V3 requires the `X-Apple-I-MD-RINFO` finish-provisioning field.
+All three backends support V1 and accept standard V3 finish messages. The macOS V3 routing fallback is experimental. For clients that append paths to a queryless base URL, choose the default with `--backend`. See [Compatibility](docs/compatibility.md) and the [runtime settings and Compose example](docs/operations.md#runtime-profile-and-header-reference).
 
 ## API endpoints
 

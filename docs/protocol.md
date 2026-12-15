@@ -34,7 +34,9 @@ server closes connection
 ## V1 response fields
 
 `GET /` returns a JSON object with:
-`X-Apple-I-Client-Time`, `X-Apple-I-MD`, `X-Apple-I-MD-M`, `X-Apple-I-MD-RINFO`, `X-Apple-I-MD-LU`, `X-Apple-I-SRL-NO`, `X-MMe-Client-Info`, `X-Apple-I-TimeZone`, `X-Apple-Locale`, `X-Mme-Device-Id`, and `User-Agent`.
+`X-Apple-I-Client-Time`, `X-Apple-I-MD`, `X-Apple-I-MD-M`, `X-Apple-I-MD-RINFO`, `X-Apple-I-MD-LU`, `X-Apple-I-SRL-NO`, `X-MMe-Client-Info`, `X-Apple-I-TimeZone`, `X-Apple-Locale`, `X-Mme-Device-Id`, `User-Agent`, and `X-Apple-Client-App-Name`.
+
+The profile matches `/v3/client_info`. [Static header settings](operations.md#runtime-profile-and-header-reference) cannot override generated OTPs, timestamps or device IDs.
 
 ## Error responses
 
@@ -53,7 +55,6 @@ server closes connection
 
 ## `X-Apple-I-MD-RINFO` extension in V3 finish messages
 
-In addition to `ptm` and `tk`, the client's final provisioning message may include `"X-Apple-I-MD-RINFO"` as a positive `u64` integer or decimal string forwarded from Apple's finish-provisioning response:
+Standard clients send only `ptm` and `tk`. A client may also forward Apple's `X-Apple-I-MD-RINFO` as a positive `u64` integer or decimal string. An invalid explicit value fails the finish message.
 
-- **macOS**: Required because the pinned native binary leaves routing at `0` after standard `ptm`/`tk` completion and has no verified static fallback.
-- **Android and Windows**: Optional; defaults to `17106176` (`android`) or `84215040` (`windows`) when omitted, or stores the client-supplied value when provided.
+An explicit value takes precedence. Otherwise, the server reads routing after native completion. A lookup error fails provisioning. Only zero selects the [configured or compiled fallback](operations.md#runtime-profile-and-header-reference). The exported `adi_pb` retains the result. `/v3/get_headers` prefers nonzero saved routing, so a new fallback may require a new session.

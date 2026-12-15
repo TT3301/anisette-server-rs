@@ -41,9 +41,54 @@ CLI arguments override environment variables. `--binary` overrides the binary pa
 
 Keep the published host port bound to `127.0.0.1` for local use. Public deployments should run behind a reverse proxy with TLS and access control.
 
+### Runtime profile and header reference
+
+Each variable is optional. The server reads these values once, before opening backend binaries, touching device state, or binding a listener. An invalid value on any backend fails startup and the error names the variable. All header values accept printable ASCII (space through `~`), with at least one byte. Tabs, CR, LF, DEL, and non-ASCII bytes are rejected.
+
+| Environment variable | Used for | Compiled default | Limit |
+| --- | --- | --- | --- |
+| `ANISETTE_ANDROID_CLIENT_INFO` | Android client info | `<PC> <Windows;6.2(0,0);9200> <com.apple.AuthKit/1 (com.apple.akd/1.0)>` | 512 bytes |
+| `ANISETTE_ANDROID_USER_AGENT` | Android user agent | `akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0` | 512 bytes |
+| `ANISETTE_ANDROID_V3_ROUTING` | Android V3 fallback | `17106176` (`0x01050500`) | Positive decimal u64 |
+| `ANISETTE_MACOS_CLIENT_INFO` | macOS client info | `<MacBookPro16,2> <Mac OS X;26.7.1;25G241> <com.apple.AuthKit/1 (com.apple.akd/1.0)>` | 512 bytes |
+| `ANISETTE_MACOS_USER_AGENT` | macOS user agent | `akd/1.0 CFNetwork/3860.100.1 Darwin/25.0.0` | 512 bytes |
+| `ANISETTE_MACOS_V3_ROUTING` | Experimental macOS V3 fallback | `50660608` (`0x03050500`) | Positive decimal u64 |
+| `ANISETTE_WINDOWS_CLIENT_INFO` | Windows client info | `<PC> <Windows;6.2(0,0);9200> <com.apple.AuthKit/1 (com.apple.iTunes/12.12.4.1)>` | 512 bytes |
+| `ANISETTE_WINDOWS_USER_AGENT` | Windows user agent | `akd/1.0 CFNetwork/808.1.4` | 512 bytes |
+| `ANISETTE_WINDOWS_V3_ROUTING` | Windows V3 fallback | `84215040` (`0x05050500`) | Positive decimal u64 |
+| `ANISETTE_SERIAL_NUMBER` | `X-Apple-I-SRL-NO` in V1 and Apple provisioning | Saved serial on restore, `0` for a new identity | 64 bytes |
+| `ANISETTE_TIMEZONE` | `X-Apple-I-TimeZone` in V1 | `UTC` | 512 bytes |
+| `ANISETTE_LOCALE` | `X-Apple-Locale` in V1 | `en_US` | 512 bytes |
+| `ANISETTE_CLIENT_APP_NAME` | `X-Apple-Client-App-Name` in V1 and Apple provisioning | `Setup` | 512 bytes |
+
+Use decimal digits in routing variables, from `1` through `18446744073709551615`. The hex equivalents in the table identify the constants. Empty values, signs, whitespace, hex literals and overflow fail startup. Omit a routing variable entirely to select its compiled fallback.
+
+V1, `/v3/client_info` and server-side Apple provisioning use the same profile. V1 uses Apple's routing. See [V3 routing precedence](protocol.md#x-apple-i-md-rinfo-extension-in-v3-finish-messages). A profile query neither loads the selected binary nor starts a V1 worker.
+
+### Docker Compose
+
+Keep a separate data volume for each default backend. To update a running macOS service, use its existing volume name, change only the settings you want to pin, and run `docker compose up -d`. Restart native processes after changing the environment.
+
+```yaml
+services:
+  anisette:
+    image: ghcr.io/fdkevin0/anisette-server-rs:latest
+    command: ["--backend", "macos"]
+    ports: ["127.0.0.1:6969:6969"]
+    volumes: ["device:/data"]
+    environment:
+      ANISETTE_MACOS_V3_ROUTING: "50660608"
+      ANISETTE_LOCALE: "fr_FR"
+volumes:
+  device:
+    name: anisette-macos-data
+```
+
 ## Device state and restart
 
 On startup (and on V1 requests if not yet provisioned), the server provisions an identity with Apple and atomically writes `identity.json` before serving V1 headers. Subsequent restarts restore the saved identity without contacting Apple; generating OTPs for a provisioned device requires no network access. Corrupted or mismatched state files fail startup rather than silently resetting the device identity.
+
+Changing the profile preserves device IDs and ADI state. Omit `ANISETTE_SERIAL_NUMBER` to retain the saved serial. V1 persists an explicit replacement on its next save, even if you later remove the variable. Set it to `"0"` only to reset the serial.
 
 The Docker container runs as UID/GID `10001`. Named Docker volumes automatically inherit `/data` ownership (`10001:10001`, mode `0700`); host bind mounts must be owned by UID `10001` with mode `0700`.
 

@@ -10,6 +10,7 @@ use std::{cell::RefCell, rc::Rc};
 struct Calls {
     start: usize,
     finish: usize,
+    routing: Option<u64>,
     cancel: usize,
     drop: usize,
 }
@@ -37,10 +38,12 @@ impl ProvisioningContext for Fake {
         &mut self,
         ptm: &[u8],
         tk: &[u8],
-        _routing: Option<u64>,
+        routing: Option<u64>,
     ) -> Result<Vec<u8>, Self::Error> {
         assert_eq!((ptm, tk), (&b"p"[..], &b"t"[..]));
-        self.calls.borrow_mut().finish += 1;
+        let mut calls = self.calls.borrow_mut();
+        calls.finish += 1;
+        calls.routing = routing;
         if self.fail == "finish" {
             Err("SECRET")
         } else {
@@ -107,6 +110,19 @@ fn handshake_is_ordered_and_success_drops_without_cancel() {
     drop(s);
     let c = calls.borrow();
     assert_eq!((c.start, c.finish, c.cancel, c.drop), (1, 1, 0, 1));
+    assert_eq!(c.routing, None);
+}
+
+#[test]
+fn extended_finish_forwards_the_clients_exact_routing_value() {
+    let calls = Rc::default();
+    let mut session = Session::default();
+    begin(&mut session, &calls, "");
+    start(&mut session, &calls);
+    let end = json!({"ptm":"cA==", "tk":"dA==", "X-Apple-I-MD-RINFO":"9876543210"});
+    let reply = send(&mut session, end, &calls, "");
+    assert_eq!(reply["result"], "ProvisioningSuccess");
+    assert_eq!(calls.borrow().routing, Some(9_876_543_210));
 }
 #[test]
 fn disconnect_and_timeout_release_each_stage() {

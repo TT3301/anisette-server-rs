@@ -1,25 +1,33 @@
 //! Explicit device-only integration test; uses temporary identities and never prints secrets.
-use super::{Arc, backend, http, store};
-use anisette::provisioning::{Exchange, FinishData};
+use super::{Arc, backend, config::RuntimeConfig, http, store};
+use anisette::{
+    protocol::ClientInfo,
+    provisioning::{Exchange, FinishData},
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
-use std::{net::TcpListener, thread, time::Duration};
+use std::{
+    net::{SocketAddr, TcpListener, TcpStream},
+    thread,
+    time::Duration,
+};
 use tokio::sync::watch;
 use tokio_tungstenite::tungstenite::{self, Message};
 
 struct Server {
-    url: String,
+    addr: SocketAddr,
+    client: Client,
     stop: watch::Sender<bool>,
     task: Option<thread::JoinHandle<()>>,
     registry: Arc<backend::Registry>,
 }
 impl Server {
-    fn start(binary: Arc<backend::Assets>, path: &std::path::Path) -> Self {
-        let registry = backend::Registry::start(binary, path).unwrap();
+    fn start(binary: Arc<backend::Assets>, path: &std::path::Path, config: RuntimeConfig) -> Self {
+        let registry = backend::Registry::start(binary, path, config).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let addr = listener.local_addr().unwrap();
         let (stop, stopping) = watch::channel(false);
         let app = http::App::new(registry.clone(), stopping);
         let server_stop = stop.clone();
@@ -36,133 +44,160 @@ impl Server {
             });
         });
         Self {
-            url,
+            addr,
+            client: Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(40))
+                .build()
+                .unwrap(),
             stop,
             task: Some(task),
             registry,
         }
     }
+
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.addr)
+    }
+
+    fn get(&self, path: &str) -> Value {
+        let response = self.client.get(self.url(path)).send().unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        response.json().unwrap()
+    }
+
+    fn headers(&self, request: &Value, routing: &str) -> Value {
+        let value: Value = self
+            .client
+            .post(self.url("/v3/get_headers"))
+            .json(request)
+            .send()
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .unwrap();
+        assert_eq!(value["result"], "Headers");
+        assert!(
+            value["X-Apple-I-MD-RINFO"] == routing,
+            "unexpected V3 routing"
+        );
+        assert!(!value["X-Apple-I-MD"].as_str().unwrap().is_empty());
+        assert!(!value["X-Apple-I-MD-M"].as_str().unwrap().is_empty());
+        value
+    }
 }
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.stop.send(true);
-        if let Some(task) = self.task.take() {
-            let _ = task.join();
-        }
+        let _ = self.task.take().map(thread::JoinHandle::join);
         let _ = self.registry.shutdown();
     }
 }
-fn socket(
-    server: &Server,
-) -> tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>> {
-    let (socket, _) = tungstenite::connect(format!(
-        "{}/v3/provisioning_session",
-        server.url.replace("http://", "ws://")
-    ))
+fn socket(server: &Server) -> tungstenite::WebSocket<TcpStream> {
+    let stream = TcpStream::connect(server.addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(40)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let (mut socket, _) = tungstenite::client(
+        format!("ws://{}/v3/provisioning_session", server.addr),
+        stream,
+    )
     .unwrap();
-    if let tungstenite::stream::MaybeTlsStream::Plain(stream) = socket.get_ref() {
-        stream
-            .set_read_timeout(Some(Duration::from_secs(40)))
-            .unwrap();
-        stream
-            .set_write_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-    }
+    assert_eq!(read(&mut socket)["result"], "GiveIdentifier");
     socket
 }
-fn read(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
-) -> Value {
+fn read(socket: &mut tungstenite::WebSocket<TcpStream>) -> Value {
     serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap()
 }
-fn send(
-    socket: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>,
-    value: Value,
-) {
+fn send(socket: &mut tungstenite::WebSocket<TcpStream>, value: Value) {
     socket
         .send(Message::Text(value.to_string().into()))
         .unwrap();
 }
 
-#[test]
-#[ignore = "requires ANISETTE_MACOS_BINARY, Apple network access and permitted Unicorn JIT"]
-fn live_http_restart_v3_restore_and_extended_provisioning() {
-    let path = std::env::var_os("ANISETTE_MACOS_BINARY").expect("set binary path explicitly");
-    let binary = Arc::new(backend::Assets::Macos(
-        adi_macos::Binary::open(std::path::Path::new(&path)).unwrap(),
-    ));
-    run_live(&binary, |finish| {
-        (
-            json!({
-                "ptm": STANDARD.encode(&finish.ptm),
-                "tk": STANDARD.encode(&finish.tk),
-                "X-Apple-I-MD-RINFO": finish.routing.to_string(),
-            }),
-            finish.routing,
-        )
-    });
+fn load(backend: backend::Backend, variable: &str) -> Arc<backend::Assets> {
+    let path = std::env::var_os(variable).unwrap_or_else(|| panic!("set {variable} explicitly"));
+    Arc::new(backend.load(std::path::Path::new(&path)).unwrap())
 }
 
-fn standard_v3_end(finish: &FinishData, fallback_routing: u64) -> (Value, u64) {
-    assert_ne!(finish.routing, 0);
-    (
-        json!({
-            "ptm": STANDARD.encode(&finish.ptm),
-            "tk": STANDARD.encode(&finish.tk),
-        }),
-        fallback_routing,
-    )
+pub(super) fn android_assets() -> Arc<backend::Assets> {
+    load(backend::Backend::Android, "ANISETTE_ANDROID_LIBS")
+}
+
+pub(super) fn macos_assets() -> Arc<backend::Assets> {
+    load(backend::Backend::Macos, "ANISETTE_MACOS_BINARY")
+}
+
+pub(super) fn windows_assets() -> Arc<backend::Assets> {
+    load(backend::Backend::Windows, "ANISETTE_WINDOWS_BINARY")
+}
+
+#[test]
+#[ignore = "requires ANISETTE_MACOS_BINARY, Apple network access and permitted Unicorn JIT"]
+fn live_macos_http_restart_and_standard_v3() {
+    run_live(&macos_assets(), "50660608");
+}
+
+#[test]
+#[ignore = "requires ANISETTE_MACOS_BINARY, Apple network access and permitted Unicorn JIT"]
+fn live_macos_v3_override_and_extended_provisioning() {
+    let binary = macos_assets();
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("device");
+    let config = RuntimeConfig::from_pairs([("ANISETTE_MACOS_V3_ROUTING", "17")]).unwrap();
+    let server = Server::start(binary.clone(), &directory, config);
+    let (standard, _) = provision_v3(&server, standard_v3_end);
+    server.headers(&standard, "17");
+    let (extended, routing) = provision_v3(&server, |finish| {
+        let mut end = standard_v3_end(finish);
+        end["X-Apple-I-MD-RINFO"] = json!(finish.routing.to_string());
+        end
+    });
+    let routing = routing.to_string();
+    server.headers(&extended, &routing);
+    drop(server);
+    let server = Server::start(binary, &directory, RuntimeConfig::from_pairs([]).unwrap());
+    server.headers(&standard, "17");
+    server.headers(&extended, &routing);
+}
+
+fn standard_v3_end(finish: &FinishData) -> Value {
+    json!({"ptm": STANDARD.encode(&finish.ptm), "tk": STANDARD.encode(&finish.tk)})
 }
 
 #[test]
 #[ignore = "requires ANISETTE_ANDROID_LIBS, Apple network and permitted Unicorn JIT"]
 fn live_android_http_restart_and_standard_v3() {
-    let path = std::env::var_os("ANISETTE_ANDROID_LIBS").expect("set Android directory explicitly");
-    let assets = Arc::new(backend::Assets::Android(
-        adi_android::Libraries::open(std::path::Path::new(&path)).unwrap(),
-    ));
-    run_live(&assets, |finish| standard_v3_end(finish, 17_106_176));
+    run_live(&android_assets(), "17106176");
 }
 
 #[test]
 #[ignore = "requires ANISETTE_WINDOWS_BINARY, Apple network and permitted Unicorn JIT"]
 fn live_windows_http_restart_and_standard_v3() {
-    let path = std::env::var_os("ANISETTE_WINDOWS_BINARY").expect("set Windows binary explicitly");
-    let assets = Arc::new(backend::Assets::Windows(
-        adi_windows::Binary::open(std::path::Path::new(&path)).unwrap(),
-    ));
-    run_live(&assets, |finish| standard_v3_end(finish, 84_215_040));
+    run_live(&windows_assets(), "84215040");
 }
 
-fn run_live(binary: &Arc<backend::Assets>, build_end: impl FnOnce(&FinishData) -> (Value, u64)) {
+fn run_live(binary: &Arc<backend::Assets>, expected_routing: &str) {
+    let compiled_profile = binary.backend().compiled_profile();
+    let defaults = || RuntimeConfig::from_pairs([]).unwrap();
     let root = tempfile::tempdir().unwrap();
     let directory = root.path().join("device");
-    let client = Client::builder()
-        .no_proxy()
-        .timeout(Duration::from_secs(40))
-        .build()
-        .unwrap();
-    let server = Server::start(binary.clone(), &directory);
-    let profile: Value = client
-        .get(format!("{}/v3/client_info", server.url))
-        .send()
-        .unwrap()
-        .json()
-        .unwrap();
-    assert_eq!(profile["client_info"], binary.profile().client_info);
-    assert_eq!(profile["user_agent"], binary.profile().user_agent);
-    let response = client.get(&server.url).send().unwrap();
-    assert_eq!(response.status(), 200);
-    assert_eq!(response.headers()["cache-control"], "no-store");
-    let first: Value = response.json().unwrap();
-    assert!(
-        first["X-Apple-I-MD"]
-            .as_str()
-            .is_some_and(|s| !s.is_empty())
-    );
-    let next: Value = client.get(&server.url).send().unwrap().json().unwrap();
-    assert_eq!(first["X-Apple-I-MD-M"], next["X-Apple-I-MD-M"]);
-    assert_eq!(first["X-Mme-Device-Id"], next["X-Mme-Device-Id"]);
+    let server = Server::start(binary.clone(), &directory, defaults());
+    let profile = server.get("/v3/client_info");
+    assert_eq!(profile["client_info"], compiled_profile.client_info);
+    assert_eq!(profile["user_agent"], compiled_profile.user_agent);
+    let first = server.get("/");
+    assert!(!first["X-Apple-I-MD"].as_str().unwrap().is_empty());
+    assert!(!first["X-Apple-I-MD-M"].as_str().unwrap().is_empty());
+    assert!(!first["X-Mme-Device-Id"].as_str().unwrap().is_empty());
+    let next = server.get("/");
+    assert!(first["X-Apple-I-MD-M"] == next["X-Apple-I-MD-M"]);
+    assert!(first["X-Mme-Device-Id"] == next["X-Mme-Device-Id"]);
     drop(server);
     let identity_path = directory.join("identity.json");
     let mut legacy: Value =
@@ -170,69 +205,106 @@ fn run_live(binary: &Arc<backend::Assets>, build_end: impl FnOnce(&FinishData) -
     legacy["headers"]["client_info"] = json!("<Legacy>");
     legacy["headers"]["user_agent"] = json!("legacy/1.0");
     std::fs::write(&identity_path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-    let server = Server::start(binary.clone(), &directory);
-    let restored: Value = client.get(&server.url).send().unwrap().json().unwrap();
-    assert_eq!(first["X-Apple-I-MD-M"], restored["X-Apple-I-MD-M"]);
-    assert_eq!(first["X-Mme-Device-Id"], restored["X-Mme-Device-Id"]);
-    assert_eq!(restored["X-MMe-Client-Info"], binary.profile().client_info);
-    assert_eq!(restored["User-Agent"], binary.profile().user_agent);
+    let server = Server::start(binary.clone(), &directory, defaults());
+    let restored = server.get("/");
+    assert!(first["X-Apple-I-MD-M"] == restored["X-Apple-I-MD-M"]);
+    assert!(first["X-Mme-Device-Id"] == restored["X-Mme-Device-Id"]);
+    assert_eq!(restored["X-MMe-Client-Info"], compiled_profile.client_info);
+    assert_eq!(restored["User-Agent"], compiled_profile.user_agent);
 
     let record: Value = serde_json::from_slice(&std::fs::read(&identity_path).unwrap()).unwrap();
     assert_eq!(
         record["headers"]["client_info"],
-        binary.profile().client_info
+        compiled_profile.client_info
     );
-    assert_eq!(record["headers"]["user_agent"], binary.profile().user_agent);
+    assert_eq!(record["headers"]["user_agent"], compiled_profile.user_agent);
     let identifier: [u8; 16] = serde_json::from_value(record["identifier"].clone()).unwrap();
     let request = json!({"identifier":STANDARD.encode(identifier),"adi_pb":record["adi_pb"]});
-    for _ in 0..2 {
-        let response: Value = client
-            .post(format!("{}/v3/get_headers", server.url))
-            .json(&request)
-            .send()
-            .unwrap()
-            .json()
-            .unwrap();
-        assert_eq!(response["result"], "Headers");
-        assert_eq!(response["X-Apple-I-MD-M"], first["X-Apple-I-MD-M"]);
-        assert_eq!(response["X-Apple-I-MD-RINFO"], first["X-Apple-I-MD-RINFO"]);
-    }
-    let bad = client
-        .post(format!("{}/v3/get_headers", server.url))
+    let check_restore = || {
+        let routing = first["X-Apple-I-MD-RINFO"].as_str().unwrap();
+        let response = server.headers(&request, routing);
+        assert!(response["X-Apple-I-MD-M"] == first["X-Apple-I-MD-M"]);
+    };
+    check_restore();
+    check_restore();
+    let bad = server
+        .client
+        .post(server.url("/v3/get_headers"))
         .body("{}")
         .send()
         .unwrap();
     assert_eq!(bad.status(), 200);
     assert_eq!(bad.json::<Value>().unwrap()["result"], "GetHeadersError");
-    let large = client
-        .post(format!("{}/v3/get_headers", server.url))
+    let large = server
+        .client
+        .post(server.url("/v3/get_headers"))
         .body(vec![b' '; anisette::protocol::MAX_MESSAGE_BYTES + 1])
         .send()
         .unwrap();
     assert_eq!(large.status(), 413);
 
-    let mut sessions = vec![];
-    for _ in 0..4 {
-        let mut ws = socket(&server);
-        assert_eq!(read(&mut ws)["result"], "GiveIdentifier");
-        sessions.push(ws);
-    }
-    let excess = tungstenite::connect(format!(
-        "{}/v3/provisioning_session",
-        server.url.replace("http://", "ws://")
-    ));
+    let first_ws = socket(&server);
+    let second_ws = socket(&server);
+    let third_ws = socket(&server);
+    let fourth_ws = socket(&server);
+    let excess = tungstenite::connect(format!("ws://{}/v3/provisioning_session", server.addr));
     assert!(matches!(excess, Err(tungstenite::Error::Http(response)) if response.status() == 503));
-    for mut ws in sessions {
+    let close = |mut ws| {
         send(&mut ws, json!({}));
         assert_eq!(read(&mut ws)["result"], "InvalidIdentifier");
-    }
+    };
+    close(first_ws);
+    close(second_ws);
+    close(third_ws);
+    close(fourth_ws);
 
-    // Standard clients omit `X-Apple-I-MD-RINFO`; extended clients forward Apple's value.
+    let (request, _) = provision_v3(&server, standard_v3_end);
+    server.headers(&request, expected_routing);
+    server.headers(&request, expected_routing);
+    drop(server);
+
+    let config = RuntimeConfig::from_pairs([
+        ("ANISETTE_ANDROID_V3_ROUTING", "1"),
+        ("ANISETTE_MACOS_V3_ROUTING", "1"),
+        ("ANISETTE_WINDOWS_V3_ROUTING", "1"),
+        ("ANISETTE_ANDROID_USER_AGENT", "Restart/1"),
+        ("ANISETTE_MACOS_USER_AGENT", "Restart/1"),
+        ("ANISETTE_WINDOWS_USER_AGENT", "Restart/1"),
+        ("ANISETTE_SERIAL_NUMBER", "new serial"),
+    ])
+    .unwrap();
+    let server = Server::start(binary.clone(), &directory, config);
+    let v1 = server.get("/");
+    assert_eq!(v1["User-Agent"], "Restart/1");
+    assert_eq!(v1["X-Apple-I-SRL-NO"], "new serial");
+    assert!(
+        v1["X-Mme-Device-Id"] == first["X-Mme-Device-Id"],
+        "device ID changed"
+    );
+    assert!(
+        v1["X-Apple-I-MD-M"] == first["X-Apple-I-MD-M"],
+        "machine ID changed"
+    );
+    server.headers(&request, expected_routing);
+    drop(server);
+    let store = store::Store::open(&directory, binary.name()).unwrap();
+    let (_, _, saved) = store.load().unwrap().unwrap();
+    assert_eq!(saved.serial, "new serial");
+}
+
+fn provision_v3(server: &Server, build_end: impl FnOnce(&FinishData) -> Value) -> (Value, u64) {
     let mut id = [0; 16];
     getrandom::fill(&mut id).unwrap();
-    let (exchange, spim) = Exchange::start(id, binary.profile()).unwrap();
-    let mut ws = socket(&server);
-    assert_eq!(read(&mut ws)["result"], "GiveIdentifier");
+    let profile = server.get("/v3/client_info");
+    let (exchange, spim) = Exchange::start(
+        id,
+        ClientInfo {
+            client_info: profile["client_info"].as_str().unwrap(),
+            user_agent: profile["user_agent"].as_str().unwrap(),
+        },
+    )
+    .unwrap();
+    let mut ws = socket(server);
     send(&mut ws, json!({"identifier":STANDARD.encode(id)}));
     assert_eq!(read(&mut ws)["result"], "GiveStartProvisioningData");
     send(&mut ws, json!({"spim":STANDARD.encode(spim)}));
@@ -241,31 +313,9 @@ fn run_live(binary: &Arc<backend::Assets>, build_end: impl FnOnce(&FinishData) -
     let finish = exchange
         .finish(&STANDARD.decode(start["cpim"].as_str().unwrap()).unwrap())
         .unwrap();
-    let (end_message, expected_routing) = build_end(&finish);
-    send(&mut ws, end_message);
+    send(&mut ws, build_end(&finish));
     let end = read(&mut ws);
     assert_eq!(end["result"], "ProvisioningSuccess");
-    drop(ws);
     let request = json!({"identifier":STANDARD.encode(id),"adi_pb":end["adi_pb"]});
-    for _ in 0..2 {
-        let response: Value = client
-            .post(format!("{}/v3/get_headers", server.url))
-            .json(&request)
-            .send()
-            .unwrap()
-            .json()
-            .unwrap();
-        assert_eq!(response["result"], "Headers");
-        assert_eq!(
-            response["X-Apple-I-MD-RINFO"]
-                .as_str()
-                .and_then(|s| s.parse::<u64>().ok()),
-            Some(expected_routing)
-        );
-    }
-    drop(server);
-    assert!(store::Store::open(&directory, binary.name()).is_ok());
-    println!(
-        "Live V1/restart, V3 restore, provisioning, limits and shutdown passed; temporary state deleted; no account login tested"
-    );
+    (request, finish.routing)
 }

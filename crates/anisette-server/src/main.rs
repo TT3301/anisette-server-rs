@@ -52,76 +52,62 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(args: Args) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+fn run(args: Args) -> anisette::provisioning::Result<()> {
     let config = config::RuntimeConfig::from_env()?;
     let path = args.binary_path();
     let assets = Arc::new(args.backend.load(path)?);
     if args.check {
-        println!("{} backend binaries verified", assets.name());
+        println!("{} backend binaries verified", args.backend.name());
         return Ok(());
     }
     let registry = backend::Registry::start(assets, &args.state_dir, config)?;
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .max_blocking_threads(8)
-        .enable_all()
-        .build()?;
-    let result = runtime.block_on(async {
-        let listener = tokio::net::TcpListener::bind(args.listen).await?;
-        let (stop, stopping) = tokio::sync::watch::channel(false);
-        let app = http::App::new(registry.clone(), stopping);
-        eprintln!(
-            "Listening on {}; default backend={}; override per request with ?backend=android|macos|windows",
-            listener.local_addr()?,
-            registry.default_backend().name()
-        );
-        let server = http::serve(listener, app, stop.clone());
-        tokio::pin!(server);
-        tokio::select! {
-            result = &mut server => result,
-            _ = shutdown_signal() => {
-                let _ = stop.send(true);
-                server.await
-            }
-        }
-    });
-    registry.shutdown()?;
-    result?;
-    Ok(())
+    http::serve(
+        registry,
+        tokio::net::TcpListener::bind(args.listen),
+        shutdown_signal(),
+    )
 }
 
 async fn shutdown_signal() {
     #[cfg(unix)]
+    if let Ok(mut terminate) =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
     {
-        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
-            Ok(mut terminate) => tokio::select! {
-                _ = tokio::signal::ctrl_c() => {},
-                _ = terminate.recv() => {},
-            },
-            Err(_) => {
-                let _ = tokio::signal::ctrl_c().await;
-            }
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = terminate.recv() => {},
         }
+        return;
     }
-    #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Args, Backend, Parser, Path, SocketAddr};
+    use clap::CommandFactory;
+
+    fn parse(extra: &[&str]) -> Result<Args, clap::Error> {
+        // Supply env-backed flags explicitly so ambient ANISETTE_LISTEN/STATE_DIR cannot leak in.
+        let mut argv = vec![
+            "server",
+            "--listen",
+            "127.0.0.1:6969",
+            "--state-dir",
+            "data",
+        ];
+        argv.extend_from_slice(extra);
+        Args::try_parse_from(argv)
+    }
 
     #[test]
     fn backend_selects_bundled_binary_unless_overridden() {
-        let args = Args::try_parse_from(["server"]).unwrap();
+        let args = parse(&[]).unwrap();
         assert_eq!(args.backend, Backend::Android);
         assert_eq!(args.binary_path(), Path::new("/assets"));
-        for (backend, binary) in [
-            ("android", "/assets"),
-            ("macos", "/assets/CoreADI-26.x86_64"),
-            ("windows", "/assets/CoreADI.dll"),
-        ] {
-            let args = Args::try_parse_from(["server", "--backend", backend]).unwrap();
+
+        let check = |backend, binary| {
+            let args = parse(&["--backend", backend]).unwrap();
             assert_eq!(args.binary_path(), Path::new(binary));
             let args = Args::try_parse_from([
                 "server",
@@ -138,24 +124,41 @@ mod tests {
             assert_eq!(args.binary_path(), Path::new("/custom/binary"));
             assert_eq!(args.listen, "127.0.0.1:7000".parse::<SocketAddr>().unwrap());
             assert_eq!(args.state_dir, Path::new("/custom/state"));
-        }
+        };
+        check("android", "/assets");
+        check("macos", "/assets/CoreADI-26.x86_64");
+        check("windows", "/assets/CoreADI.dll");
     }
 
     #[test]
     fn cli_defaults_and_validation() {
+        let cmd = Args::command();
+        let listen_default = cmd
+            .get_arguments()
+            .find(|a| a.get_id() == "listen")
+            .unwrap()
+            .get_default_values()[0]
+            .to_str()
+            .unwrap()
+            .parse::<SocketAddr>()
+            .unwrap();
+        assert!(listen_default.ip().is_loopback());
+        let state_default = &cmd
+            .get_arguments()
+            .find(|a| a.get_id() == "state_dir")
+            .unwrap()
+            .get_default_values()[0];
+        assert_eq!(state_default, "data");
+
+        assert!(parse(&["--backend", "android"]).is_ok());
+        assert!(parse(&["--backend", "macos"]).is_ok());
+        assert!(parse(&["--backend", "windows"]).is_ok());
+        assert!(parse(&["--check"]).unwrap().check);
+        assert!(!parse(&[]).unwrap().check);
+        assert!(parse(&["--backend", "fake"]).is_err());
         assert!(
-            Args::try_parse_from(["server"])
-                .unwrap()
-                .listen
-                .ip()
-                .is_loopback()
+            Args::try_parse_from(["server", "--listen", "bad-address", "--state-dir", "data",])
+                .is_err()
         );
-        for name in ["android", "macos", "windows"] {
-            assert!(Args::try_parse_from(["server", "--backend", name]).is_ok());
-        }
-        assert!(Args::try_parse_from(["server", "--check"]).unwrap().check);
-        assert!(!Args::try_parse_from(["server"]).unwrap().check);
-        assert!(Args::try_parse_from(["server", "--backend", "fake"]).is_err());
-        assert!(Args::try_parse_from(["server", "--listen", "bad-address"]).is_err());
     }
 }
